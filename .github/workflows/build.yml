@@ -55,8 +55,8 @@ jobs:
           KERNEL_EXTENSION_HEADER_SEARCH_PATHS: ${{ github.workspace }}/RenesasXHCIFix/MacKernelSDK/Headers
           KERNEL_FRAMEWORK_HEADERS: ${{ github.workspace }}/RenesasXHCIFix/MacKernelSDK/Headers
         run: |
-          chmod +x ./RenesasXHCIFix/build.sh
-          ./RenesasXHCIFix/build.sh 2>&1 | tee build.log
+          chmod +x build.sh
+          build.sh 2>&1 | tee build.log
 
       - name: Locate output
         run: |
