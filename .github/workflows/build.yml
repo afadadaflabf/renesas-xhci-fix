@@ -46,7 +46,7 @@ jobs:
           export CODE_SIGNING_ALLOWED=NO
           export CODE_SIGNING_REQUIRED=NO
           export CODE_SIGN_IDENTITY=""
-          ./build.sh
+          ./RenesasXHCIFix/build.sh
 
       - name: Locate output
         run: |
