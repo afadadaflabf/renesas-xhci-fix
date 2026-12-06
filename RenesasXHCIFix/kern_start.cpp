@@ -23,15 +23,10 @@
 //      This bounds OUR duty, not the whole work loop's CPU budget.
 //    At most one manual call per tick (no drain loop).
 //
-//  AUTOMATIC: no boot-args, no control sysctls. Hooks install only on the
-//  verified hardware (vendor/device ID); arms from the controller's start,
-//  pauses around power transitions and stops before the driver frees its
-//  interrupt resources.
-//
-//  WARNING: with the LC_UUID image gate removed these offsets are applied to
-//  WHATEVER AppleUSBXHCI is loaded. A future driver revision that moves them will
-//  read/write wrong memory -> kernel panic. Re-verify the offsets after any system
-//  update that replaces AppleUSBXHCI (or restore an image identity check).
+//  AUTOMATIC: no boot-args, no control sysctls. Hooks install on any
+//  AppleUSBXHCI image; only the hardware (PCI vendor/device ID) is checked.
+//  Arms from the controller's start, pauses around power transitions and stops
+//  before the driver frees its interrupt resources.
 //
 //  CONCURRENCY:
 //   - All state mutators (timer action, the three gated driver hooks, commit
@@ -48,7 +43,7 @@
 //   - In-flight manual vs. driver teardown is NOT proven safe; the reentry
 //     counters in kern.rxhci.stats record whether it is ever reached.
 //
-//  Build-specific layout:
+//  Build-specific layout (measured on 25G241):
 //    controller + 0xe40 .. +0xe78 : 8 AppleUSBXHCIInterrupter* (slots 0x1c8..0x1cf)
 //    controller + 0x2a8 : uint64 power/run state; working == 3
 //    controller + 0x2b0 : uint32; running == 1
@@ -100,14 +95,13 @@ static constexpr size_t  kOffTrbControl  = 0xc;    // TRB -> control dword
 static constexpr uint32_t kRingMask      = 0x3ff;  // 1024 TRBs
 
 // --- hardware gate -----------------------------------------------------------
-//
-// ONLY remaining gate. The polling hooks attach to a card whose PCI provider
-// reports vendor-id 0x1912 and device-id 0x0015 (uPD720202) or 0x0014
-// (uPD720201). IDs are read the same way the driver reads PCI properties, so
-// the byte order matches the original working 0x0015 check.
+
+// Only the Renesas uPD720201 / uPD720202 ExpressCard controllers are serviced.
+// Vendor/device IDs are read from the IOKit PCI provider in the same byte order
+// the driver uses. No system-version or binary-image (LC_UUID) check is done.
 static constexpr uint16_t kVendorRenesas   = 0x1912;
-static constexpr uint16_t kDeviceUPD720202 = 0x0015;
 static constexpr uint16_t kDeviceUPD720201 = 0x0014;
+static constexpr uint16_t kDeviceUPD720202 = 0x0015;
 
 static bool hooksReady;
 
@@ -454,69 +448,79 @@ static void attach(IOService *ctrl) {
 		return;
 	}
 
+	// Capture / publish / arm all happen under the gate in commitAction.
 	IOReturn r = wl->runAction(commitAction, ctrl, timer, wl);
 	if (r != kIOReturnSuccess) {
-		// Rolled back under the gate already (object ownership stays with us).
-		if (gLifecycle != Empty && gLifecycle != Terminal) {
-			// commitAction published then a later check failed - not expected,
-			// but unpublish defensively under the registry lock.
-		}
 		wl->removeEventSource(timer);
-		timer->cancelTimeout();
-		// No refs were handed out: release directly.
 		timer->release();
-		for (size_t i = 0; i < gStorage.num; i++)
-			if (gStorage.interrupters[i]) { gStorage.interrupters[i]->release(); gStorage.interrupters[i] = nullptr; }
-		gStorage.num = 0;
-		if (gStorage.wl)   { gStorage.wl->release();   gStorage.wl = nullptr; }
-		if (gStorage.ctrl) { gStorage.ctrl->release(); gStorage.ctrl = nullptr; }
-		gStorage.timer = nullptr;
-		IOLockLock(gCtxLock);
-		gCtx = nullptr;
-		IOLockUnlock(gCtxLock);
 		wl->release();
-		releaseReservation();
+		releaseReservation();         // nothing published; free the slot now
+		SYSLOG("rxhci", "attach: commit failed 0x%x", r);
 		return;
 	}
-	// Object ownership now belongs to the published Ctx; drop our wl reference.
-	wl->release();
+	wl->release();                    // commit took its own retain into gStorage
+	SYSLOG("rxhci", "attached (powerReady=%d)", gPowerReady);
 }
 
-// --- driver hooks (all gated) ------------------------------------------------
+// --- AppleUSBXHCI lifecycle hooks --------------------------------------------
 
-static IOReturn wrapStart(IOService *that, IOService *provider) {
-	IOReturn r = FunctionCast(wrapStart, orgStart)(that, provider);
-	if (r == kIOReturnSuccess)
-		attach(that);
+static bool wrapStart(void *that, void *provider) {
+	bool ok = FunctionCast(wrapStart, orgStart)(that, provider);
+	if (ok)
+		attach(static_cast<IOService *>(that));
+	return ok;
+}
+
+static IOReturn wrapStopThreadCallGated(void *that) {
+	// Take ownership of the publish reference and unpublish, iff it is ours.
+	IOLockLock(gCtxLock);
+	Ctx *c = nullptr;
+	if (gCtx && gCtx->ctrl == that) {
+		c = gCtx;
+		gCtx = nullptr;             // new readers can no longer find it
+	}
+	IOLockUnlock(gCtxLock);
+	if (!c)
+		return FunctionCast(wrapStopThreadCallGated, orgStop)(that);
+
+	// Did our poll's manual overlap this stop, and are we gated?
+	if (gActivePoll > 0)
+		OSIncrementAtomic(&gStopDuringPoll);
+	if (c->wl && !c->wl->inGate())
+		OSIncrementAtomic(&gNotInGate);
+
+	gLifecycle = Stopping;          // forbid any arm/rearm
+	gEpoch++;
+	gArmed = 0;
+	c->timer->cancelTimeout();
+	c->wl->removeEventSource(c->timer);
+
+	IOReturn r = FunctionCast(wrapStopThreadCallGated, orgStop)(that);
+
+	gLifecycle = Terminal;
+	publishDiag(0, 0);
+	putCtx(c);                      // drop publish ref AFTER orig; frees once readers done
 	return r;
 }
 
-// Entering a power transition: pause the timer. Depth counts nesting so a
-// shallow-sleep / doze cycle (power-down then up before our commit ran) cannot
-// leave a stale Paused behind.
-static IOReturn wrapSetPowerStateGated(void *that, unsigned long state, IOService *what) {
+static IOReturn wrapSetPowerStateGated(void *that, unsigned long powerState, void *whatDevice) {
 	Ctx *c = acquireFor(that);
 	if (c) {
-		if (gTransitionDepth == 0 && gLifecycle == Ready) {
-			gLifecycle = Paused;
-			gPowerReady = 0;
-			gArmed = 0;
-			gEpoch++;                        // forbid any in-flight action from re-arming
-			if (c->timer) {
-				c->timer->cancelTimeout();   // gated context: no completion race
-				OSIncrementAtomic(&gPowerDuringPoll);
-			}
-		}
-		if (gTransitionDepth < 0x7fffffff) gTransitionDepth++;
+		if (gActivePoll > 0)                   // overlap counter (scoped to our poll)
+			OSIncrementAtomic(&gPowerDuringPoll);
+		if (c->wl && !c->wl->inGate())
+			OSIncrementAtomic(&gNotInGate);
+		gTransitionDepth++;
+		gPowerReady = 0;
+		gEpoch++;
+		gArmed = 0;
+		c->timer->cancelTimeout();
 	}
-	IOReturn r = FunctionCast(wrapSetPowerStateGated, orgPower)(that, state, what);
+	IOReturn r = FunctionCast(wrapSetPowerStateGated, orgPower)(that, powerState, whatDevice);
 	if (c) {
-		if (gTransitionDepth > 0) gTransitionDepth--;
-		int depth = gTransitionDepth;
-		int powerState = (what ? what->getProperty("PowerState") : nullptr) ? 3 : 0;
-		// A real power state of 3 is not directly readable here; trust the driver's
-		// own post-condition instead: re-read hardware state.
-		powerState = readPowerReady(c->ctrl) ? 3 : 0;
+		int depth = --gTransitionDepth;
+		// Resume only at the outermost transition to the working power state 3,
+		// and only if this instance is still the published, non-stopped one.
 		IOLockLock(gCtxLock);
 		bool still = (gCtx == c);
 		IOLockUnlock(gCtxLock);
@@ -561,7 +565,7 @@ static void onKext(KernelPatcher &patcher, size_t id, mach_vm_address_t slide, s
 
 	if (patcher.routeMultiple(id, requests, slide, size, true, false)) {
 		hooksReady = true;
-		SYSLOG("rxhci", "hooks installed (no image gate - hardware ID gated only)");
+		SYSLOG("rxhci", "hooks installed");
 	} else {
 		SYSLOG("rxhci", "failed to install hooks: %d - staying inert", patcher.getError());
 		patcher.clearError();
@@ -636,7 +640,9 @@ PluginConfiguration ADDPR(config) {
 	bootargOff, arrsize(bootargOff),
 	bootargDebug, arrsize(bootargDebug),
 	bootargBeta, arrsize(bootargBeta),
-	KernelVersion::Any,
-	KernelVersion::Any,
+	// No kernel-version gate. KernelPatcher::KernelAny (0) makes Lilu's
+	// compatibleKernel() accept every Darwin major, including future ones.
+	static_cast<KernelVersion>(KernelPatcher::KernelAny),
+	static_cast<KernelVersion>(KernelPatcher::KernelAny),
 	[]() { pluginStart(); }
 };
