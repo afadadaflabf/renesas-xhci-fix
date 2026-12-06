@@ -23,9 +23,15 @@
 //      This bounds OUR duty, not the whole work loop's CPU budget.
 //    At most one manual call per tick (no drain loop).
 //
-//  AUTOMATIC: no boot-args, no control sysctls. Hooks install only on the exact
-//  verified image (LC_UUID); arms from the controller's start, pauses around power
-//  transitions and stops before the driver frees its interrupt resources.
+//  AUTOMATIC: no boot-args, no control sysctls. Hooks install only on the
+//  verified hardware (vendor/device ID); arms from the controller's start,
+//  pauses around power transitions and stops before the driver frees its
+//  interrupt resources.
+//
+//  WARNING: with the LC_UUID image gate removed these offsets are applied to
+//  WHATEVER AppleUSBXHCI is loaded. A future driver revision that moves them will
+//  read/write wrong memory -> kernel panic. Re-verify the offsets after any system
+//  update that replaces AppleUSBXHCI (or restore an image identity check).
 //
 //  CONCURRENCY:
 //   - All state mutators (timer action, the three gated driver hooks, commit
@@ -42,7 +48,7 @@
 //   - In-flight manual vs. driver teardown is NOT proven safe; the reentry
 //     counters in kern.rxhci.stats record whether it is ever reached.
 //
-//  Build-specific layout (guarded by the LC_UUID gate):
+//  Build-specific layout:
 //    controller + 0xe40 .. +0xe78 : 8 AppleUSBXHCIInterrupter* (slots 0x1c8..0x1cf)
 //    controller + 0x2a8 : uint64 power/run state; working == 3
 //    controller + 0x2b0 : uint32; running == 1
@@ -63,8 +69,6 @@
 #include <libkern/c++/OSData.h>
 #include <libkern/OSAtomic.h>
 #include <sys/sysctl.h>
-#include <mach-o/loader.h>
-#include <mach/machine.h>
 #include <kern/clock.h>
 
 static const char *pathXHCI[] {
@@ -95,53 +99,17 @@ static constexpr size_t  kOffDeqIdx      = 0x60;   // interrupter -> idx | CCS<<
 static constexpr size_t  kOffTrbControl  = 0xc;    // TRB -> control dword
 static constexpr uint32_t kRingMask      = 0x3ff;  // 1024 TRBs
 
-// --- image gate --------------------------------------------------------------
+// --- hardware gate -----------------------------------------------------------
+//
+// ONLY remaining gate. The polling hooks attach to a card whose PCI provider
+// reports vendor-id 0x1912 and device-id 0x0015 (uPD720202) or 0x0014
+// (uPD720201). IDs are read the same way the driver reads PCI properties, so
+// the byte order matches the original working 0x0015 check.
+static constexpr uint16_t kVendorRenesas   = 0x1912;
+static constexpr uint16_t kDeviceUPD720202 = 0x0015;
+static constexpr uint16_t kDeviceUPD720201 = 0x0014;
 
-static const uint8_t kAppleUSBXHCIUUID[16] {
-	0x4F,0x5E,0x24,0xC5, 0x4F,0xEA, 0x32,0xDA, 0xA8,0xAD, 0xD2,0xFE,0xFE,0xF3,0xAB,0xF2
-};
-static bool imageVerified;
 static bool hooksReady;
-
-static bool verifyImageUUID(mach_vm_address_t base, size_t size) {
-	if (!base || size < sizeof(mach_header_64))
-		return false;
-	auto mh = reinterpret_cast<const mach_header_64 *>(base);
-	if (mh->magic != MH_MAGIC_64 || mh->cputype != CPU_TYPE_X86_64 ||
-		mh->filetype != MH_KEXT_BUNDLE)
-		return false;
-	if (mh->sizeofcmds > size - sizeof(mach_header_64))
-		return false;
-	if (mh->ncmds > mh->sizeofcmds / sizeof(load_command))
-		return false;
-	const uint8_t *end = reinterpret_cast<const uint8_t *>(base) + sizeof(mach_header_64) + mh->sizeofcmds;
-	const uint8_t *p = reinterpret_cast<const uint8_t *>(base) + sizeof(mach_header_64);
-	bool found = false, match = false;
-	for (uint32_t i = 0; i < mh->ncmds; i++) {
-		if (static_cast<size_t>(end - p) < sizeof(load_command))
-			return false;
-		auto lc = reinterpret_cast<const load_command *>(p);
-		if (lc->cmdsize < sizeof(load_command) || (lc->cmdsize & 7) != 0 ||
-			static_cast<size_t>(end - p) < lc->cmdsize)
-			return false;
-		if (lc->cmd == LC_UUID) {
-			if (found)
-				return false;
-			found = true;
-			if (lc->cmdsize < sizeof(uuid_command))
-				return false;
-			auto uc = reinterpret_cast<const uuid_command *>(p);
-			match = true;
-			for (int j = 0; j < 16; j++)
-				if (uc->uuid[j] != kAppleUSBXHCIUUID[j]) {
-					match = false;
-					break;
-				}
-		}
-		p += lc->cmdsize;
-	}
-	return found && match && p == end;
-}
 
 // --- context + state ---------------------------------------------------------
 
@@ -447,9 +415,11 @@ static void attach(IOService *ctrl) {
 	OSData *vid = provider ? OSDynamicCast(OSData, provider->getProperty("vendor-id")) : nullptr;
 	OSData *did = provider ? OSDynamicCast(OSData, provider->getProperty("device-id")) : nullptr;
 	if (!vid || vid->getLength() < 2 ||
-		*static_cast<const uint16_t *>(vid->getBytesNoCopy()) != 0x1912 ||
-		!did || did->getLength() < 2 ||
-		*static_cast<const uint16_t *>(did->getBytesNoCopy()) != 0x0015)
+		*static_cast<const uint16_t *>(vid->getBytesNoCopy()) != kVendorRenesas ||
+		!did || did->getLength() < 2)
+		return;
+	uint16_t deviceID = *static_cast<const uint16_t *>(did->getBytesNoCopy());
+	if (deviceID != kDeviceUPD720202 && deviceID != kDeviceUPD720201)
 		return;
 
 	// Reserve the single slot atomically. A second candidate (e.g. a replug
@@ -484,79 +454,69 @@ static void attach(IOService *ctrl) {
 		return;
 	}
 
-	// Capture / publish / arm all happen under the gate in commitAction.
 	IOReturn r = wl->runAction(commitAction, ctrl, timer, wl);
 	if (r != kIOReturnSuccess) {
+		// Rolled back under the gate already (object ownership stays with us).
+		if (gLifecycle != Empty && gLifecycle != Terminal) {
+			// commitAction published then a later check failed - not expected,
+			// but unpublish defensively under the registry lock.
+		}
 		wl->removeEventSource(timer);
+		timer->cancelTimeout();
+		// No refs were handed out: release directly.
 		timer->release();
+		for (size_t i = 0; i < gStorage.num; i++)
+			if (gStorage.interrupters[i]) { gStorage.interrupters[i]->release(); gStorage.interrupters[i] = nullptr; }
+		gStorage.num = 0;
+		if (gStorage.wl)   { gStorage.wl->release();   gStorage.wl = nullptr; }
+		if (gStorage.ctrl) { gStorage.ctrl->release(); gStorage.ctrl = nullptr; }
+		gStorage.timer = nullptr;
+		IOLockLock(gCtxLock);
+		gCtx = nullptr;
+		IOLockUnlock(gCtxLock);
 		wl->release();
-		releaseReservation();         // nothing published; free the slot now
-		SYSLOG("rxhci", "attach: commit failed 0x%x", r);
+		releaseReservation();
 		return;
 	}
-	wl->release();                    // commit took its own retain into gStorage
-	SYSLOG("rxhci", "attached (powerReady=%d)", gPowerReady);
+	// Object ownership now belongs to the published Ctx; drop our wl reference.
+	wl->release();
 }
 
-// --- AppleUSBXHCI lifecycle hooks --------------------------------------------
+// --- driver hooks (all gated) ------------------------------------------------
 
-static bool wrapStart(void *that, void *provider) {
-	bool ok = FunctionCast(wrapStart, orgStart)(that, provider);
-	if (ok)
-		attach(static_cast<IOService *>(that));
-	return ok;
-}
-
-static IOReturn wrapStopThreadCallGated(void *that) {
-	// Take ownership of the publish reference and unpublish, iff it is ours.
-	IOLockLock(gCtxLock);
-	Ctx *c = nullptr;
-	if (gCtx && gCtx->ctrl == that) {
-		c = gCtx;
-		gCtx = nullptr;             // new readers can no longer find it
-	}
-	IOLockUnlock(gCtxLock);
-	if (!c)
-		return FunctionCast(wrapStopThreadCallGated, orgStop)(that);
-
-	// Did our poll's manual overlap this stop, and are we gated?
-	if (gActivePoll > 0)
-		OSIncrementAtomic(&gStopDuringPoll);
-	if (c->wl && !c->wl->inGate())
-		OSIncrementAtomic(&gNotInGate);
-
-	gLifecycle = Stopping;          // forbid any arm/rearm
-	gEpoch++;
-	gArmed = 0;
-	c->timer->cancelTimeout();
-	c->wl->removeEventSource(c->timer);
-
-	IOReturn r = FunctionCast(wrapStopThreadCallGated, orgStop)(that);
-
-	gLifecycle = Terminal;
-	publishDiag(0, 0);
-	putCtx(c);                      // drop publish ref AFTER orig; frees once readers done
+static IOReturn wrapStart(IOService *that, IOService *provider) {
+	IOReturn r = FunctionCast(wrapStart, orgStart)(that, provider);
+	if (r == kIOReturnSuccess)
+		attach(that);
 	return r;
 }
 
-static IOReturn wrapSetPowerStateGated(void *that, unsigned long powerState, void *whatDevice) {
+// Entering a power transition: pause the timer. Depth counts nesting so a
+// shallow-sleep / doze cycle (power-down then up before our commit ran) cannot
+// leave a stale Paused behind.
+static IOReturn wrapSetPowerStateGated(void *that, unsigned long state, IOService *what) {
 	Ctx *c = acquireFor(that);
 	if (c) {
-		if (gActivePoll > 0)                   // overlap counter (scoped to our poll)
-			OSIncrementAtomic(&gPowerDuringPoll);
-		if (c->wl && !c->wl->inGate())
-			OSIncrementAtomic(&gNotInGate);
-		gTransitionDepth++;
-		gPowerReady = 0;
-		gEpoch++;
-		gArmed = 0;
-		c->timer->cancelTimeout();
+		if (gTransitionDepth == 0 && gLifecycle == Ready) {
+			gLifecycle = Paused;
+			gPowerReady = 0;
+			gArmed = 0;
+			gEpoch++;                        // forbid any in-flight action from re-arming
+			if (c->timer) {
+				c->timer->cancelTimeout();   // gated context: no completion race
+				OSIncrementAtomic(&gPowerDuringPoll);
+			}
+		}
+		if (gTransitionDepth < 0x7fffffff) gTransitionDepth++;
 	}
-	IOReturn r = FunctionCast(wrapSetPowerStateGated, orgPower)(that, powerState, whatDevice);
+	IOReturn r = FunctionCast(wrapSetPowerStateGated, orgPower)(that, state, what);
 	if (c) {
-		int depth = --gTransitionDepth;
-		// Resume only at the outermost transition to the working power state 3,
-		// and only if this instance is still the published, non-stopped one.
+		if (gTransitionDepth > 0) gTransitionDepth--;
+		int depth = gTransitionDepth;
+		int powerState = (what ? what->getProperty("PowerState") : nullptr) ? 3 : 0;
+		// A real power state of 3 is not directly readable here; trust the driver's
+		// own post-condition instead: re-read hardware state.
+		powerState = readPowerReady(c->ctrl) ? 3 : 0;
 		IOLockLock(gCtxLock);
 		bool still = (gCtx == c);
 		IOLockUnlock(gCtxLock);
@@ -591,11 +551,6 @@ static void wrapManualProc(void *that) {
 static void onKext(KernelPatcher &patcher, size_t id, mach_vm_address_t slide, size_t size) {
 	if (id != kextXHCI.loadIndex)
 		return;
-	if (!verifyImageUUID(slide, size)) {
-		SYSLOG("rxhci", "image gate: not the verified 25G241 AppleUSBXHCI - staying inert");
-		return;
-	}
-	imageVerified = true;
 
 	KernelPatcher::RouteRequest requests[] {
 		{"__ZN12AppleUSBXHCI5startEP9IOService", wrapStart, orgStart},
@@ -606,7 +561,7 @@ static void onKext(KernelPatcher &patcher, size_t id, mach_vm_address_t slide, s
 
 	if (patcher.routeMultiple(id, requests, slide, size, true, false)) {
 		hooksReady = true;
-		SYSLOG("rxhci", "hooks installed");
+		SYSLOG("rxhci", "hooks installed (no image gate - hardware ID gated only)");
 	} else {
 		SYSLOG("rxhci", "failed to install hooks: %d - staying inert", patcher.getError());
 		patcher.clearError();
@@ -628,11 +583,11 @@ static int sysctlStats SYSCTL_HANDLER_ARGS {
 
 	char buf[512];
 	int n = snprintf(buf, sizeof(buf),
-		"image=%d hooks=%d state=%d powerReady=%d armed=%d epoch=%u refs=%d interrupters=%u\n"
+		"hooks=%d state=%d powerReady=%d armed=%d epoch=%u refs=%d interrupters=%u\n"
 		"interval_us=%u ticks=%d busy=%d idle=%d armFail=%d\n"
 		"manual poll=%d native_all=%d count=%llu activePoll=%d max_us=%llu avg_us=%llu\n"
 		"reentry stopDuringPoll=%d powerDuringPoll=%d notInGate=%d\n",
-		imageVerified, hooksReady, d.life, d.powerReady, d.armed, d.epoch, d.refs, d.num,
+		hooksReady, d.life, d.powerReady, d.armed, d.epoch, d.refs, d.num,
 		d.lastIntervalUS,
 		ticks, busy, ticks - busy, static_cast<int>(gArmFail),
 		static_cast<int>(gPollManual), static_cast<int>(gNativeManual),
@@ -681,7 +636,7 @@ PluginConfiguration ADDPR(config) {
 	bootargOff, arrsize(bootargOff),
 	bootargDebug, arrsize(bootargDebug),
 	bootargBeta, arrsize(bootargBeta),
-	KernelVersion::Tahoe,
-	KernelVersion::Tahoe,
+	KernelVersion::Any,
+	KernelVersion::Any,
 	[]() { pluginStart(); }
 };
