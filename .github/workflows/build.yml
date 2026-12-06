@@ -26,9 +26,8 @@ jobs:
           xcodebuild -version || true
           xcrun --show-sdk-path
           clang --version
-          echo "--- 仓库实际结构 ---"
+          echo "--- 仓库结构 ---"
           ls -la
-          echo "--- 有无 Xcode 工程 ---"
           find . -name "*.xcodeproj" -o -name "*.xcworkspace" | grep . || echo "（无 .xcodeproj，走 clang 直编）"
 
       - name: Fetch MacKernelSDK
@@ -45,10 +44,15 @@ jobs:
           unzip -q Lilu-DEBUG.zip -d Lilu-DEBUG
           cp -R Lilu-DEBUG/Lilu.kext ./Lilu.kext
           cp -R Lilu-DEBUG/Lilu.kext RenesasXHCIFix/Lilu.kext
+          # 关键：在工程根和仓库根都建立 Headers 软链，供 <Headers/...> 解析
           ln -sfn Lilu-DEBUG/Lilu.kext/Contents/Resources/Headers Lilu
           ln -sfn Lilu.kext/Contents/Resources/Headers RenesasXHCIFix/Lilu
+          ln -sfn Lilu.kext/Contents/Resources/Headers RenesasXHCIFix/Headers
+          ln -sfn ../Lilu.kext/Contents/Resources/Headers Headers
+          echo "--- 软链确认 ---"
+          ls -l RenesasXHCIFix/Headers Headers Lilu
+          ls RenesasXHCIFix/Headers/plugin_start.hpp
 
-      # ↓ 核心：不依赖 xcodeproj，用 clang 直接编译链接 kext
       - name: Build kext with clang
         working-directory: RenesasXHCIFix
         env:
@@ -58,24 +62,24 @@ jobs:
           export SDKROOT
           HDR="$KSDK/Headers"
           LIB="$KSDK/Library/x86_64"
+          PW="$(pwd)"
 
-          # 清掉上一轮留下的空壳
           rm -rf build
           mkdir -p build/obj build/RenesasXHCIFix.kext/Contents/MacOS
 
-          # 收集源码（排除 SDK 与依赖目录）
           SRCS=$(find . -name "*.c" -o -name "*.cpp" -o -name "*.m" -o -name "*.mm" -o -name "*.S" \
-                 | grep -v "/MacKernelSDK/" | grep -v "/Lilu" | grep -v "/build/")
+                 | grep -v "/MacKernelSDK/" | grep -v "/Lilu" | grep -v "/build/" | sort)
           echo "== 源文件 =="
           echo "$SRCS"
           [ -n "$SRCS" ] || { echo "!! 没找到源文件"; exit 1; }
 
-          # 内核模块通用编译参数（等价 Xcode 的 KEXT 配置）
+          # -I 顺序：本工程/Lilu 的 Headers 在前，MacKernelSDK 在后
           CFLAGS="-target x86_64-apple-macos10.13 -mkernel -fno-builtin -fno-stack-protector \
                   -fno-exceptions -fno-rtti -fno-asynchronous-unwind-tables \
                   -Wall -Wno-unused -O2 -g -nostdinc \
+                  -I$PW -I$PW/Headers -I$PW/.. \
                   -I$HDR -I$HDR/kern -I$HDR/mach -I$HDR/i386 -I$HDR/osfmk \
-                  -I$HDR/libkern -I$HDR/IOKit -IDebug/Headers -I. \
+                  -I$HDR/libkern -I$HDR/libkern/libkern -I$HDR/IOKit -I$HDR/IOKit/IOKit \
                   -DKERNEL -DKERNEL_PRIVATE -DDRIVER_PRIVATE -DAPPLE -DNeXT \
                   -F${SDKROOT}/System/Library/Frameworks \
                   -isysroot $SDKROOT"
@@ -96,13 +100,10 @@ jobs:
                 -F${SDKROOT}/System/Library/Frameworks \
                 -o build/RenesasXHCIFix.kext/Contents/MacOS/RenesasXHCIFix \
                 $OBJS
-                # 若 libkmod 路径不对，改用工程自带的 stub：
-                # build/tool/libkern/../libkmod.a
 
-          # Info.plist：工程有就用工程的，没有就现造
-          if [ -f "Info.plist" ] || [ -f "RenesasXHCIFix/Info.plist" ]; then
-            cp "$(ls Info.plist RenesasXHCIFix/Info.plist 2>/dev/null | head -1)" \
-               build/RenesasXHCIFix.kext/Contents/Info.plist
+          # Info.plist：工程有就用，没有现造
+          if [ -f "Info.plist" ]; then
+            cp Info.plist build/RenesasXHCIFix.kext/Contents/Info.plist
           else
             cat > build/RenesasXHCIFix.kext/Contents/Info.plist <<'PLIST'
           <?xml version="1.0" encoding="UTF-8"?>
