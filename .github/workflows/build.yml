@@ -1,0 +1,74 @@
+name: Build RenesasXHCIFix
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:        # 支持网页上手动点 Run workflow
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        # 避免 push 触发时取到别的分支
+        # with:
+        #   ref: main
+
+      - name: Show environment
+        run: |
+          sw_vers
+          uname -m
+          xcodebuild -version || true
+          clang --version
+
+      - name: Fetch MacKernelSDK
+        run: |
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
+          ls MacKernelSDK/Headers | head
+
+      - name: Fetch Lilu (DEBUG)
+        run: |
+          curl -L# -o Lilu-DEBUG.zip \
+            https://github.com/acidanthera/Lilu/releases/download/1.7.1/Lilu-1.7.1-DEBUG.zip
+          unzip -q Lilu-DEBUG.zip -d Lilu-DEBUG
+          ls -R Lilu-DEBUG | head -40
+          # 多数 acidanthera 风格工程期待 Lilu.kext 在仓库根
+          cp -R Lilu-DEBUG/Lilu.kext ./Lilu.kext
+          # 有的 build.sh 找的是 Lilu/Headers
+          ln -sfn Lilu-DEBUG/Lilu.kext/Contents/Resources/Headers Lilu
+
+      - name: Build
+        run: |
+          chmod +x build.sh
+          export CODE_SIGNING_ALLOWED=NO
+          export CODE_SIGNING_REQUIRED=NO
+          export CODE_SIGN_IDENTITY=""
+          ./build.sh
+
+      - name: Locate output
+        run: |
+          echo "== .kext =="
+          find . -maxdepth 5 -name "*.kext" -print
+          echo "== dSYM =="
+          find . -maxdepth 5 -name "*.dSYM" -print
+
+      - name: Upload kext
+        uses: actions/upload-artifact@v4
+        with:
+          name: RenesasXHCIFix-kext
+          path: |
+            **/RenesasXHCIFix.kext
+            **/*.dSYM
+          if-no-files-found: error
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            **/build/**/*.log
+            **/*.log
