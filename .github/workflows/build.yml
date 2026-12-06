@@ -7,9 +7,7 @@ on:
   workflow_dispatch:
 
 env:
-  # 钉死 Xcode，避免 runner 镜像更新后默认版漂移
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
-  # 关键：让 clang 用 Xcode 的完整 SDK，而不是只有 CLT
   SDKROOT: /Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
 
 jobs:
@@ -31,7 +29,6 @@ jobs:
 
       - name: Fetch MacKernelSDK
         run: |
-          # 放在工程目录内，$(PROJECT_DIR)/MacKernelSDK 才能解析到
           git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git \
             RenesasXHCIFix/MacKernelSDK
           ls RenesasXHCIFix/MacKernelSDK/Headers | head
@@ -51,35 +48,40 @@ jobs:
           CODE_SIGNING_ALLOWED: NO
           CODE_SIGNING_REQUIRED: NO
           CODE_SIGN_IDENTITY: ""
-          # ↓ 这两行就是修复 mach/mach_types.h not found 的核心
           KERNEL_EXTENSION_HEADER_SEARCH_PATHS: ${{ github.workspace }}/RenesasXHCIFix/MacKernelSDK/Headers
           KERNEL_FRAMEWORK_HEADERS: ${{ github.workspace }}/RenesasXHCIFix/MacKernelSDK/Headers
         run: |
           chmod +x build.sh
-          build.sh 2>&1 | tee build.log
+          ./build.sh 2>&1 | tee build.log
 
-      - name: Locate output
+      - name: Pack whole workspace
+        if: always()
         run: |
-          echo "== .kext =="
-          find . -maxdepth 6 -name "*.kext" -print
-          echo "== dSYM =="
-          find . -maxdepth 6 -name "*.dSYM" -print
+          cd "${{ github.workspace }}"
+          OUT="RenesasXHCIFix-build-${{ github.run_number }}.tar.gz"
+          # --exclude 防止套娃：包自己、.git、下载的 zip
+          tar --exclude="./.git" \
+              --exclude="./Lilu-DEBUG.zip" \
+              --exclude="./*.tar.gz" \
+              -czf "$OUT" .
+          ls -lh "$OUT"
+          echo "ARTIFACT=$OUT" >> "$GITHUB_ENV"
+          echo "== 包内 kext =="
+          tar -tzf "$OUT" | grep -E "\.kext/" | head -20 || true
 
-      - name: Upload kext
+      - name: Upload everything
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: RenesasXHCIFix-kext
-          path: |
-            **/RenesasXHCIFix.kext
-            **/*.dSYM
+          name: RenesasXHCIFix-full-workspace
+          path: ${{ env.ARTIFACT }}
           if-no-files-found: error
+          retention-days: 7
 
-      - name: Upload build log on failure
-        if: failure()
+      - name: Upload build log
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: |
-            **/build.log
-            **/build/**/*.log
+          path: RenesasXHCIFix/build.log
           if-no-files-found: warn
