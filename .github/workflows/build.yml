@@ -4,14 +4,16 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
-  workflow_dispatch:
+  workflow_dispatch:        # 支持网页上手动点 Run workflow
 
 env:
+  # 钉死 Xcode，避免 runner 镜像更新后默认版漂移
   DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
   SDKROOT: /Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
 
 jobs:
   build:
+    # Intel (x86_64) runner，真机 macOS，非容器非交叉编译
     runs-on: macos-15-intel
     timeout-minutes: 20
 
@@ -23,12 +25,13 @@ jobs:
         run: |
           sw_vers
           uname -m
-          xcodebuild -version
+          xcodebuild -version || true
           xcrun --show-sdk-path
           clang --version
 
       - name: Fetch MacKernelSDK
         run: |
+          # 放在工程目录内，$(PROJECT_DIR)/MacKernelSDK 才能解析到
           git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git \
             RenesasXHCIFix/MacKernelSDK
           ls RenesasXHCIFix/MacKernelSDK/Headers | head
@@ -39,35 +42,81 @@ jobs:
           curl -L# -o Lilu-DEBUG.zip \
             https://github.com/acidanthera/Lilu/releases/download/1.7.1/Lilu-1.7.1-DEBUG.zip
           unzip -q Lilu-DEBUG.zip -d Lilu-DEBUG
+          ls -R Lilu-DEBUG | head -40
+          # 多数 acidanthera 风格工程期待 Lilu.kext 在仓库根
+          cp -R Lilu-DEBUG/Lilu.kext ./Lilu.kext
           cp -R Lilu-DEBUG/Lilu.kext RenesasXHCIFix/Lilu.kext
+          # 有的 build.sh 找的是 Lilu/Headers
+          ln -sfn Lilu-DEBUG/Lilu.kext/Contents/Resources/Headers Lilu
           ln -sfn Lilu.kext/Contents/Resources/Headers RenesasXHCIFix/Lilu
 
       - name: Build
         working-directory: RenesasXHCIFix
         env:
+          # 公开 CI 无签名证书，强制关闭签名
           CODE_SIGNING_ALLOWED: NO
           CODE_SIGNING_REQUIRED: NO
           CODE_SIGN_IDENTITY: ""
+          # 修复 mach/mach_types.h not found
           KERNEL_EXTENSION_HEADER_SEARCH_PATHS: ${{ github.workspace }}/RenesasXHCIFix/MacKernelSDK/Headers
           KERNEL_FRAMEWORK_HEADERS: ${{ github.workspace }}/RenesasXHCIFix/MacKernelSDK/Headers
+          # 强制 Release，Debug 配置常只编译不链接
+          CONFIGURATION: Release
         run: |
           chmod +x build.sh
           ./build.sh 2>&1 | tee build.log
+          # 别让 tee 吞掉真实退出码
+          echo "build.sh exit = ${PIPESTATUS[0]}"
+          exit ${PIPESTATUS[0]}
 
+      # ↓ 不挑文件、不靠 glob，直接把证据写进包根目录
+      - name: Diagnose
+        if: always()
+        run: |
+          cd "${{ github.workspace }}"
+          {
+            echo "===== build/ 完整树（含空目录）====="
+            find RenesasXHCIFix/build -print 2>/dev/null | sort | sed 's/^/  /'
+            echo ""
+            echo "===== 所有 kext 内部结构 ====="
+            for k in $(find . -name "*.kext" -not -path "*/.git/*" 2>/dev/null); do
+              echo "  [KEXT] $k"
+              ls -lR "$k" | sed 's/^/    /'
+              BIN="$k/Contents/MacOS/$(basename "$k" .kext)"
+              if [ -f "$BIN" ]; then
+                echo "    -> binary OK: $(file -b "$BIN"), $(stat -f '%z' "$BIN") bytes"
+              else
+                echo "    -> !! 缺可执行文件: $BIN"
+              fi
+              echo ""
+            done
+            echo "===== Mach-O 文件清单 ====="
+            find . -type f ! -path "*/.git/*" -print0 2>/dev/null \
+              | xargs -0 file 2>/dev/null | grep -i "mach-o" | sed 's/^/  /' || echo "  (无)"
+            echo ""
+            echo "===== xcodebuild -list ====="
+            (cd RenesasXHCIFix && xcodebuild -list 2>&1 | sed 's/^/  /')
+            echo ""
+            echo "===== build.log 末尾 80 行 ====="
+            tail -80 RenesasXHCIFix/build.log 2>/dev/null | sed 's/^/  /' || echo "  (无日志)"
+          } | tee BUILD_INFO.txt
+
+      # ↓ 整个工作目录打成一个包，不做任何文件挑选
       - name: Pack whole workspace
         if: always()
         run: |
           cd "${{ github.workspace }}"
           OUT="RenesasXHCIFix-build-${{ github.run_number }}.tar.gz"
-          # --exclude 防止套娃：包自己、.git、下载的 zip
-          tar --exclude="./.git" \
+          # --dereference 把软链解开成真实目录，避免 Windows 解压后变死链
+          tar --dereference \
+              --exclude="./.git" \
               --exclude="./Lilu-DEBUG.zip" \
               --exclude="./*.tar.gz" \
               -czf "$OUT" .
           ls -lh "$OUT"
           echo "ARTIFACT=$OUT" >> "$GITHUB_ENV"
-          echo "== 包内 kext =="
-          tar -tzf "$OUT" | grep -E "\.kext/" | head -20 || true
+          echo "== 包内 kext 条目 =="
+          tar -tzf "$OUT" | grep -E "\.kext/" | head -30 || true
 
       - name: Upload everything
         if: always()
@@ -83,5 +132,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: build-log
-          path: RenesasXHCIFix/build.log
+          path: |
+            BUILD_INFO.txt
+            RenesasXHCIFix/build.log
           if-no-files-found: warn
