@@ -4,56 +4,66 @@ on:
   push:
     branches: [ main, master ]
   pull_request:
-  workflow_dispatch:        # 支持网页上手动点 Run workflow
+  workflow_dispatch:
+
+env:
+  # 钉死 Xcode，避免 runner 镜像更新后默认版漂移
+  DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+  # 关键：让 clang 用 Xcode 的完整 SDK，而不是只有 CLT
+  SDKROOT: /Applications/Xcode_16.4.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk
 
 jobs:
   build:
     runs-on: macos-15-intel
+    timeout-minutes: 20
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-        # 避免 push 触发时取到别的分支
-        # with:
-        #   ref: main
 
       - name: Show environment
         run: |
           sw_vers
           uname -m
-          xcodebuild -version || true
+          xcodebuild -version
+          xcrun --show-sdk-path
           clang --version
 
       - name: Fetch MacKernelSDK
         run: |
-          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git MacKernelSDK
-          ls MacKernelSDK/Headers | head
+          # 放在工程目录内，$(PROJECT_DIR)/MacKernelSDK 才能解析到
+          git clone --depth 1 https://github.com/acidanthera/MacKernelSDK.git \
+            RenesasXHCIFix/MacKernelSDK
+          ls RenesasXHCIFix/MacKernelSDK/Headers | head
+          ls RenesasXHCIFix/MacKernelSDK/Library/x86_64
 
       - name: Fetch Lilu (DEBUG)
         run: |
           curl -L# -o Lilu-DEBUG.zip \
             https://github.com/acidanthera/Lilu/releases/download/1.7.1/Lilu-1.7.1-DEBUG.zip
           unzip -q Lilu-DEBUG.zip -d Lilu-DEBUG
-          ls -R Lilu-DEBUG | head -40
-          # 多数 acidanthera 风格工程期待 Lilu.kext 在仓库根
-          cp -R Lilu-DEBUG/Lilu.kext ./Lilu.kext
-          # 有的 build.sh 找的是 Lilu/Headers
-          ln -sfn Lilu-DEBUG/Lilu.kext/Contents/Resources/Headers Lilu
+          cp -R Lilu-DEBUG/Lilu.kext RenesasXHCIFix/Lilu.kext
+          ln -sfn Lilu.kext/Contents/Resources/Headers RenesasXHCIFix/Lilu
 
       - name: Build
+        working-directory: RenesasXHCIFix
+        env:
+          CODE_SIGNING_ALLOWED: NO
+          CODE_SIGNING_REQUIRED: NO
+          CODE_SIGN_IDENTITY: ""
+          # ↓ 这两行就是修复 mach/mach_types.h not found 的核心
+          KERNEL_EXTENSION_HEADER_SEARCH_PATHS: ${{ github.workspace }}/RenesasXHCIFix/MacKernelSDK/Headers
+          KERNEL_FRAMEWORK_HEADERS: ${{ github.workspace }}/RenesasXHCIFix/MacKernelSDK/Headers
         run: |
-          chmod +x  ./RenesasXHCIFix/build.sh
-          export CODE_SIGNING_ALLOWED=NO
-          export CODE_SIGNING_REQUIRED=NO
-          export CODE_SIGN_IDENTITY=""
-          ./RenesasXHCIFix/build.sh
+          chmod +x ./RenesasXHCIFix/build.sh
+          ./RenesasXHCIFix/build.sh 2>&1 | tee build.log
 
       - name: Locate output
         run: |
           echo "== .kext =="
-          find . -maxdepth 5 -name "*.kext" -print
+          find . -maxdepth 6 -name "*.kext" -print
           echo "== dSYM =="
-          find . -maxdepth 5 -name "*.dSYM" -print
+          find . -maxdepth 6 -name "*.dSYM" -print
 
       - name: Upload kext
         uses: actions/upload-artifact@v4
@@ -70,5 +80,6 @@ jobs:
         with:
           name: build-log
           path: |
+            **/build.log
             **/build/**/*.log
-            **/*.log
+          if-no-files-found: warn
